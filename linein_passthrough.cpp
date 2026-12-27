@@ -1,5 +1,5 @@
 // linein_passthrough.cpp
-// Low-latency WASAPI Shared Mode (IAudioClient3) passthrough for EAPO-XT compatibility.
+// Low-latency WASAPI Exclusive Capture -> IAudioClient3 Shared Render passthrough (EAPO-XT compatible).
 
 #define NOMINMAX
 #include <windows.h>
@@ -67,6 +67,13 @@ struct DeviceInfo {
     std::wstring name;
 };
 
+enum class SampleFmt {
+    Float32,
+    Int32,
+    Int24Packed,
+    Int16
+};
+
 struct StereoRingBuffer {
     std::vector<float> data; // interleaved L, R
     size_t capacityFrames = 0;
@@ -82,7 +89,6 @@ struct StereoRingBuffer {
 
     void Push(float l, float r) {
         if (count == capacityFrames) {
-            // Overwrite oldest frame on full buffer
             readPos = (readPos + 1) % capacityFrames;
             --count;
         }
@@ -159,13 +165,11 @@ HRESULT FindDevice(IMMDeviceEnumerator* enumerator, EDataFlow flow,
         return hr;
     }
 
-    // Exact endpoint ID match first
     if (SUCCEEDED(enumerator->GetDevice(query.c_str(), outDev))) {
         matchedName = query;
         return S_OK;
     }
 
-    // Case-insensitive friendly name substring match
     std::wstring qLower = ToLower(query);
     for (const auto& d : EnumerateDevices(enumerator, flow)) {
         if (ToLower(d.name).find(qLower) != std::wstring::npos) {
@@ -186,9 +190,26 @@ bool IsFloat32Format(const WAVEFORMATEX* wf) {
     return false;
 }
 
-HRESULT InitLowLatencyStream(IMMDevice* dev, ComPtr<IAudioClient3>& client,
-                             WAVEFORMATEX** outFmt, UINT32& usedPeriod, UINT32& bufFrames,
-                             HANDLE hEvent, const wchar_t* label) {
+WAVEFORMATEXTENSIBLE MakeExtensibleFormat(DWORD sampleRate, WORD channels,
+                                          WORD containerBits, WORD validBits,
+                                          const GUID& subFormat) {
+    WAVEFORMATEXTENSIBLE wfe{};
+    wfe.Format.wFormatTag      = WAVE_FORMAT_EXTENSIBLE;
+    wfe.Format.nChannels       = channels;
+    wfe.Format.nSamplesPerSec  = sampleRate;
+    wfe.Format.wBitsPerSample  = containerBits;
+    wfe.Format.nBlockAlign     = channels * (containerBits / 8);
+    wfe.Format.nAvgBytesPerSec = sampleRate * wfe.Format.nBlockAlign;
+    wfe.Format.cbSize          = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
+    wfe.Samples.wValidBitsPerSample = validBits;
+    wfe.dwChannelMask          = (channels == 1) ? SPEAKER_FRONT_CENTER : KSAUDIO_SPEAKER_STEREO;
+    wfe.SubFormat              = subFormat;
+    return wfe;
+}
+
+HRESULT InitSharedStream(IMMDevice* dev, ComPtr<IAudioClient3>& client,
+                         WAVEFORMATEX** outFmt, UINT32& usedPeriod, UINT32& bufFrames,
+                         HANDLE hEvent, const wchar_t* label) {
     HRESULT hr = dev->Activate(__uuidof(IAudioClient3), CLSCTX_ALL, nullptr,
                                reinterpret_cast<void**>(client.Put()));
     if (FAILED(hr)) return hr;
@@ -223,14 +244,134 @@ HRESULT InitLowLatencyStream(IMMDevice* dev, ComPtr<IAudioClient3>& client,
 
     double sr = static_cast<double>((*outFmt)->nSamplesPerSec);
     std::wcout << L"[" << label << L"] " << (*outFmt)->nSamplesPerSec << L" Hz, "
-               << (*outFmt)->nChannels << L" ch | period: " << usedPeriod << L" frames ("
+               << (*outFmt)->nChannels << L" ch, float32 | period: " << usedPeriod << L" frames ("
                << (usedPeriod * 1000.0 / sr) << L" ms) | default: " << defPeriod
                << L" frames (" << (defPeriod * 1000.0 / sr) << L" ms) | buf: "
                << bufFrames << L" frames\n";
     return S_OK;
 }
 
-int RunSession(IMMDeviceEnumerator* enumerator, const std::wstring& inQuery, const std::wstring& outQuery) {
+HRESULT InitExclusiveCapture(IMMDevice* dev, DWORD targetSampleRate,
+                             ComPtr<IAudioClient>& client,
+                             UINT32& outChannels, SampleFmt& outSampleFmt,
+                             UINT32& outPeriodFrames, UINT32& outBufFrames,
+                             HANDLE hEvent) {
+    HRESULT hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                               reinterpret_cast<void**>(client.Put()));
+    if (FAILED(hr)) return hr;
+
+    struct Candidate {
+        WORD containerBits;
+        WORD validBits;
+        GUID subFormat;
+        SampleFmt fmt;
+        const wchar_t* desc;
+    };
+
+    const Candidate candidates[] = {
+        { 32, 24, KSDATAFORMAT_SUBTYPE_PCM,        SampleFmt::Int32,       L"24-in-32 PCM" },
+        { 24, 24, KSDATAFORMAT_SUBTYPE_PCM,        SampleFmt::Int24Packed, L"24-bit PCM"   },
+        { 32, 32, KSDATAFORMAT_SUBTYPE_PCM,        SampleFmt::Int32,       L"32-bit PCM"   },
+        { 16, 16, KSDATAFORMAT_SUBTYPE_PCM,        SampleFmt::Int16,       L"16-bit PCM"   },
+        { 32, 32, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, SampleFmt::Float32,     L"32-bit float" }
+    };
+
+    WAVEFORMATEXTENSIBLE chosen{};
+    const wchar_t* chosenDesc = nullptr;
+    bool found = false;
+
+    for (const auto& c : candidates) {
+        WAVEFORMATEXTENSIBLE test = MakeExtensibleFormat(targetSampleRate, 2, c.containerBits, c.validBits, c.subFormat);
+        if (client->IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE,
+                                      reinterpret_cast<const WAVEFORMATEX*>(&test), nullptr) == S_OK) {
+            chosen = test;
+            outSampleFmt = c.fmt;
+            outChannels = 2;
+            chosenDesc = c.desc;
+            found = true;
+            break;
+        }
+    }
+
+    if (!found) {
+        std::wcerr << L"[IN-EXCL] No supported 2ch Exclusive format found at " << targetSampleRate << L" Hz.\n";
+        return AUDCLNT_E_UNSUPPORTED_FORMAT;
+    }
+
+    REFERENCE_TIME defPeriod = 0, minPeriod = 0;
+    hr = client->GetDevicePeriod(&defPeriod, &minPeriod);
+    if (FAILED(hr)) return hr;
+
+    REFERENCE_TIME hnsPeriod = (minPeriod > 0) ? minPeriod : defPeriod;
+
+    hr = client->Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE,
+                            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                            hnsPeriod, hnsPeriod,
+                            reinterpret_cast<const WAVEFORMATEX*>(&chosen), nullptr);
+
+    if (hr == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED) {
+        UINT32 alignedFrames = 0;
+        hr = client->GetBufferSize(&alignedFrames);
+        if (FAILED(hr)) return hr;
+
+        hnsPeriod = static_cast<REFERENCE_TIME>(
+            (10000000.0 * static_cast<double>(alignedFrames) / static_cast<double>(targetSampleRate)) + 0.5
+        );
+
+        // Must re-activate IAudioClient before retrying Initialize
+        hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                           reinterpret_cast<void**>(client.Put()));
+        if (FAILED(hr)) return hr;
+
+        hr = client->Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE,
+                                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                hnsPeriod, hnsPeriod,
+                                reinterpret_cast<const WAVEFORMATEX*>(&chosen), nullptr);
+    }
+
+    if (FAILED(hr)) {
+        std::wcerr << L"[IN-EXCL] Initialize failed (HRESULT 0x" << std::hex << hr << std::dec << L").\n";
+        return hr;
+    }
+
+    hr = client->SetEventHandle(hEvent);
+    if (FAILED(hr)) return hr;
+
+    hr = client->GetBufferSize(&outBufFrames);
+    if (FAILED(hr)) return hr;
+
+    outPeriodFrames = outBufFrames;
+    double sr = static_cast<double>(targetSampleRate);
+    std::wcout << L"[IN-EXCL] " << targetSampleRate << L" Hz, " << outChannels << L" ch, "
+               << chosenDesc << L" | period: " << outPeriodFrames << L" frames ("
+               << (outPeriodFrames * 1000.0 / sr) << L" ms) | driver min: "
+               << (minPeriod / 10000.0) << L" ms | buf: " << outBufFrames << L" frames\n";
+    return S_OK;
+}
+
+inline float ReadSampleAsFloat(const BYTE* data, UINT32 frameIdx, UINT32 chIdx, UINT32 totalCh, SampleFmt fmt) {
+    size_t idx = static_cast<size_t>(frameIdx) * totalCh + chIdx;
+    switch (fmt) {
+        case SampleFmt::Float32:
+            return reinterpret_cast<const float*>(data)[idx];
+        case SampleFmt::Int32:
+            return static_cast<float>(reinterpret_cast<const int32_t*>(data)[idx]) / 2147483648.0f;
+        case SampleFmt::Int24Packed: {
+            const uint8_t* p = data + idx * 3;
+            int32_t v = static_cast<int32_t>(p[0]) |
+                        (static_cast<int32_t>(p[1]) << 8) |
+                        (static_cast<int32_t>(p[2]) << 16);
+            if (v & 0x800000) v |= 0xFF000000;
+            return static_cast<float>(v) / 8388608.0f;
+        }
+        case SampleFmt::Int16:
+            return static_cast<float>(reinterpret_cast<const int16_t*>(data)[idx]) / 32768.0f;
+    }
+    return 0.0f;
+}
+
+int RunSession(IMMDeviceEnumerator* enumerator, const std::wstring& inQuery,
+               const std::wstring& outQuery, bool forceSharedIn) {
     ComPtr<IMMDevice> capDev, renDev;
     std::wstring capName, renName;
 
@@ -248,57 +389,84 @@ int RunSession(IMMDeviceEnumerator* enumerator, const std::wstring& inQuery, con
     HANDLE hCapEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     HANDLE hRenEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
-    ComPtr<IAudioClient3> capClient, renClient;
-    WAVEFORMATEX* capFmt = nullptr;
+    ComPtr<IAudioClient3> renClient;
+    ComPtr<IAudioClient3> capClientShared;
+    ComPtr<IAudioClient>  capClientExcl;
+    IAudioClient* capBase = nullptr;
+
     WAVEFORMATEX* renFmt = nullptr;
-    UINT32 capPeriod = 0, capBuf = 0, renPeriod = 0, renBuf = 0;
+    WAVEFORMATEX* capFmtShared = nullptr;
+    UINT32 renPeriod = 0, renBuf = 0;
+    UINT32 capPeriod = 0, capBuf = 0;
+    UINT32 inCh = 2;
+    SampleFmt capSampleFmt = SampleFmt::Float32;
 
     auto cleanup = [&]() {
-        if (capClient) capClient->Stop();
+        if (capBase) capBase->Stop();
         if (renClient) renClient->Stop();
-        if (capFmt) CoTaskMemFree(capFmt);
+        if (capFmtShared) CoTaskMemFree(capFmtShared);
         if (renFmt) CoTaskMemFree(renFmt);
         if (hCapEvent) CloseHandle(hCapEvent);
         if (hRenEvent) CloseHandle(hRenEvent);
     };
 
-    if (FAILED(InitLowLatencyStream(capDev.ptr, capClient, &capFmt, capPeriod, capBuf, hCapEvent, L"IN")) ||
-        FAILED(InitLowLatencyStream(renDev.ptr, renClient, &renFmt, renPeriod, renBuf, hRenEvent, L"OUT"))) {
+    // Initialize Render (Speakers) first so we know its exact sample rate
+    if (FAILED(InitSharedStream(renDev.ptr, renClient, &renFmt, renPeriod, renBuf, hRenEvent, L"OUT-SHARED"))) {
         cleanup();
         return 2;
     }
 
-    if (capFmt->nSamplesPerSec != renFmt->nSamplesPerSec) {
-        std::wcerr << L"Sample rate mismatch (" << capFmt->nSamplesPerSec
-                   << L" Hz vs " << renFmt->nSamplesPerSec
-                   << L" Hz). Match both in mmsys.cpl.\n";
-        cleanup();
-        return 3;
+    // Initialize Capture (Line In) in Exclusive Mode unless --shared-in is set
+    bool capReady = false;
+    if (!forceSharedIn) {
+        if (SUCCEEDED(InitExclusiveCapture(capDev.ptr, renFmt->nSamplesPerSec, capClientExcl,
+                                           inCh, capSampleFmt, capPeriod, capBuf, hCapEvent))) {
+            capBase = capClientExcl.ptr;
+            capReady = true;
+        } else {
+            std::wcerr << L"Exclusive capture unavailable, falling back to Shared Mode...\n";
+        }
+    }
+
+    if (!capReady) {
+        if (FAILED(InitSharedStream(capDev.ptr, capClientShared, &capFmtShared,
+                                    capPeriod, capBuf, hCapEvent, L"IN-SHARED"))) {
+            cleanup();
+            return 2;
+        }
+        if (capFmtShared->nSamplesPerSec != renFmt->nSamplesPerSec) {
+            std::wcerr << L"Sample rate mismatch (" << capFmtShared->nSamplesPerSec
+                       << L" Hz vs " << renFmt->nSamplesPerSec
+                       << L" Hz). Match both in mmsys.cpl.\n";
+            cleanup();
+            return 3;
+        }
+        inCh = capFmtShared->nChannels;
+        capSampleFmt = SampleFmt::Float32;
+        capBase = capClientShared.ptr;
     }
 
     ComPtr<IAudioCaptureClient> capService;
     ComPtr<IAudioRenderClient> renService;
-    if (FAILED(capClient->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(capService.Put()))) ||
+    if (FAILED(capBase->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(capService.Put()))) ||
         FAILED(renClient->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void**>(renService.Put())))) {
         cleanup();
         return 4;
     }
 
-    const UINT32 inCh  = capFmt->nChannels;
     const UINT32 outCh = renFmt->nChannels;
     const UINT32 maxPeriod = std::max(capPeriod, renPeriod);
 
     StereoRingBuffer ring;
-    ring.Init(std::max<size_t>(capFmt->nSamplesPerSec / 4, maxPeriod * 16));
+    ring.Init(std::max<size_t>(renFmt->nSamplesPerSec / 4, maxPeriod * 16));
 
-    // Cap backlog so latency never drifts upward after a system hiccup
     const size_t maxBacklogFrames    = maxPeriod * 4;
     const size_t targetBacklogFrames = maxPeriod * 2;
 
     DWORD taskIndex = 0;
     HANDLE hMmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
 
-    if (FAILED(capClient->Start()) || FAILED(renClient->Start())) {
+    if (FAILED(capBase->Start()) || FAILED(renClient->Start())) {
         if (hMmcss) AvRevertMmThreadCharacteristics(hMmcss);
         cleanup();
         return 5;
@@ -326,10 +494,9 @@ int RunSession(IMMDeviceEnumerator* enumerator, const std::wstring& inQuery, con
             if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
                 for (UINT32 i = 0; i < numFrames; ++i) ring.Push(0.0f, 0.0f);
             } else {
-                const float* f = reinterpret_cast<const float*>(data);
                 for (UINT32 i = 0; i < numFrames; ++i) {
-                    float l = f[i * inCh];
-                    float r = (inCh >= 2) ? f[i * inCh + 1] : l;
+                    float l = ReadSampleAsFloat(data, i, 0, inCh, capSampleFmt);
+                    float r = (inCh >= 2) ? ReadSampleAsFloat(data, i, 1, inCh, capSampleFmt) : l;
                     ring.Push(l, r);
                 }
             }
@@ -361,7 +528,6 @@ int RunSession(IMMDeviceEnumerator* enumerator, const std::wstring& inQuery, con
                 ring.Pop(l, r);
                 outF[i * outCh] = l;
                 if (outCh >= 2) outF[i * outCh + 1] = r;
-                // Channels 2..outCh-1 (FC, LFE, SL, SR) stay 0.0f for EAPO-XT
             }
             streamHr = renService->ReleaseBuffer(avail, 0);
             if (FAILED(streamHr)) break;
@@ -373,7 +539,7 @@ int RunSession(IMMDeviceEnumerator* enumerator, const std::wstring& inQuery, con
 
     if (FAILED(streamHr)) {
         std::wcerr << L"Stream interrupted (HRESULT 0x" << std::hex << streamHr << std::dec << L").\n";
-        return 10; // trigger auto-recovery
+        return 10;
     }
     return 0;
 }
@@ -381,7 +547,7 @@ int RunSession(IMMDeviceEnumerator* enumerator, const std::wstring& inQuery, con
 void PrintUsage() {
     std::wcout << L"Usage:\n"
                << L"  linein_passthrough.exe --list\n"
-               << L"  linein_passthrough.exe --in \"Line In\" --out \"Speakers\" [--hidden]\n";
+               << L"  linein_passthrough.exe --in \"Line\" --out \"Speakers\" [--shared-in] [--hidden]\n";
 }
 
 int main() {
@@ -390,6 +556,7 @@ int main() {
 
     bool listOnly = false;
     bool hidden = false;
+    bool forceSharedIn = false;
     std::wstring inQuery, outQuery;
 
     for (int i = 1; i < argc; ++i) {
@@ -398,6 +565,8 @@ int main() {
             listOnly = true;
         } else if (arg == L"--hidden") {
             hidden = true;
+        } else if (arg == L"--shared-in") {
+            forceSharedIn = true;
         } else if (arg == L"--in" && i + 1 < argc) {
             inQuery = argv[++i];
         } else if (arg == L"--out" && i + 1 < argc) {
@@ -450,9 +619,8 @@ int main() {
     g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
 
-    // Auto-recovery loop if device resets or sample rate changes
     while (g_running) {
-        int rc = RunSession(enumerator.ptr, inQuery, outQuery);
+        int rc = RunSession(enumerator.ptr, inQuery, outQuery, forceSharedIn);
         if (rc == 0 || !g_running) break;
         std::wcout << L"Retrying in 1.5 seconds...\n";
         std::this_thread::sleep_for(std::chrono::milliseconds(1500));
