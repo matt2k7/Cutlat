@@ -23,7 +23,7 @@ jobs:
         run: >
           cl /O2 /EHsc /std:c++17 /MT linein_passthrough.cpp
           /Fe:linein_passthrough.exe
-          /link user32.lib ole32.lib avrt.lib shell32.lib
+          /link user32.lib ole32.lib avrt.lib shell32.lib uuid.lib
 
       - name: Upload EXE artifact
         uses: actions/upload-artifact@v4
