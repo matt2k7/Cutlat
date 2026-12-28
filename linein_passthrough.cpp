@@ -60,6 +60,10 @@ static constexpr UINT WM_APP_LOG         = WM_APP + 2;
 static constexpr UINT WM_APP_STATE       = WM_APP + 3;
 static constexpr UINT WM_APP_SHOW_WINDOW = WM_APP + 4;
 
+// Embedded Icon Resource IDs (resource.rc)
+static constexpr UINT IDI_APP_RUNNING    = 101;
+static constexpr UINT IDI_APP_STOPPED    = 102;
+
 // Tray menu IDs
 static constexpr UINT IDM_TRAY_SHOW   = 4001;
 static constexpr UINT IDM_TRAY_TOGGLE = 4002;
@@ -1665,6 +1669,9 @@ struct GuiApp {
     HFONT hMonoFont = nullptr;
     int dpi = 96;
 
+    HICON hIconRunSm  = nullptr;
+    HICON hIconStopSm = nullptr;
+
     NOTIFYICONDATAW nid{};
     bool trayAdded = false;
     bool taskInstalled = false;
@@ -1815,6 +1822,8 @@ struct GuiApp {
         EnableWindow(Ctrl(IDC_BTN_RELOAD_DSP), running);
 
         if (trayAdded) {
+            nid.uFlags = NIF_ICON | NIF_TIP;
+            nid.hIcon  = running ? hIconRunSm : hIconStopSm;
             wcscpy_s(nid.szTip, running ? L"Line-In Passthrough (Running)" : L"Line-In Passthrough (Stopped)");
             Shell_NotifyIconW(NIM_MODIFY, &nid);
         }
@@ -1859,14 +1868,24 @@ struct GuiApp {
         }
     }
 
+    HICON LoadAppIcon(UINT resId, bool smallIcon) const {
+        int cx = GetSystemMetrics(smallIcon ? SM_CXSMICON : SM_CXICON);
+        int cy = GetSystemMetrics(smallIcon ? SM_CYSMICON : SM_CYICON);
+        HICON h = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(resId), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR));
+        return h ? h : LoadIconW(nullptr, IDI_APPLICATION);
+    }
+
     void InitTrayIcon() {
+        hIconRunSm  = LoadAppIcon(IDI_APP_RUNNING, true);
+        hIconStopSm = LoadAppIcon(IDI_APP_STOPPED, true);
+
         nid.cbSize = sizeof(nid);
         nid.hWnd = hwnd;
         nid.uID = 1;
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_APP_TRAY;
-        nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-        wcscpy_s(nid.szTip, L"Line-In Passthrough");
+        nid.hIcon = hIconStopSm;
+        wcscpy_s(nid.szTip, L"Line-In Passthrough (Stopped)");
         trayAdded = (Shell_NotifyIconW(NIM_ADD, &nid) != FALSE);
     }
 
@@ -2124,6 +2143,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             return 0;
 
         case WM_DESTROY:
+            if (g_app->hIconRunSm) DestroyIcon(g_app->hIconRunSm);
+            if (g_app->hIconStopSm) DestroyIcon(g_app->hIconStopSm);
             if (g_app->hFont) DeleteObject(g_app->hFont);
             if (g_app->hMonoFont) DeleteObject(g_app->hMonoFont);
             PostQuitMessage(0);
@@ -2325,7 +2346,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     wc.cbSize        = sizeof(wc);
     wc.lpfnWndProc   = MainWndProc;
     wc.hInstance     = hInstance;
-    wc.hIcon         = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hIcon         = app.LoadAppIcon(IDI_APP_RUNNING, false);
+    wc.hIconSm       = app.LoadAppIcon(IDI_APP_RUNNING, true);
     wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
     wc.lpszClassName = kAppClass;
