@@ -456,7 +456,7 @@ ParsedEqFile ParseEapoEqFile(const std::wstring& path) {
     if (path.empty()) return res;
 
     // Open using wide path (MSVC supports std::ifstream(const wchar_t*))
-    std::ifstream in(std::filesystem::path(path));
+    std::ifstream in{ std::filesystem::path(path) };
     if (!in.is_open()) return res;
     res.loaded = true;
 
